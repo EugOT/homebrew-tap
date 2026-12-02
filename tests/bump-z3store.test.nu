@@ -366,12 +366,74 @@ def run-all [] {
     assert-true ($step.uses =~ '@[0-9a-f]{40}$') $"action must be pinned to 40-hex SHA: ($step.uses)"
   }
   print "PASS: .github/workflows/bump.yml wiring and least-privilege checks"
+
+  # 19. Write-token scoping: HOMEBREW_TAP_BUMP_TOKEN appears ONLY in Bump formula step env
+  let secret_name = "HOMEBREW_TAP_BUMP_TOKEN"
+  let secret_expr = '${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}'
+  let wf_env_json = ($wf.env? | default {} | to json --raw)
+  assert-true (not ($wf_env_json | str contains $secret_name)) $"workflow-level env must not reference ($secret_name): ($wf_env_json)"
+
+  for job_entry in ($wf.jobs | transpose job_id job_def) {
+    let job_env_json = ($job_entry.job_def.env? | default {} | to json --raw)
+    assert-true (not ($job_env_json | str contains $secret_name)) $"job ($job_entry.job_id) env must not reference ($secret_name): ($job_env_json)"
+
+    for step in ($job_entry.job_def.steps? | default []) {
+      let step_name = ($step.name? | default "<unnamed>")
+      let step_with = ($step.with? | default {})
+      let step_with_json = ($step_with | to json --raw)
+      let step_token_input = ($step_with.token? | default "" | into string)
+      assert-true (not ($step_token_input | str contains $secret_name)) $"step ($step_name) must not pass ($secret_name) in with.token"
+      assert-true (not ($step_with_json | str contains $secret_name)) $"step ($step_name) with must not reference ($secret_name): ($step_with_json)"
+
+      if $step_name == "Bump formula" {
+        let step_env = ($step.env? | default {})
+        assert-true (($step_env.HOMEBREW_TAP_BUMP_TOKEN? | default "") == $secret_expr) "Bump formula step env must set HOMEBREW_TAP_BUMP_TOKEN from secret"
+        assert-true (($step_env.HOMEBREW_GITHUB_API_TOKEN? | default "") == $secret_expr) "Bump formula step env must set HOMEBREW_GITHUB_API_TOKEN from secret"
+        assert-true (($step_env.GH_TOKEN? | default "") == $secret_expr) "Bump formula step env must set GH_TOKEN from secret"
+        let step_without_env_json = ($step | reject -o env | to json --raw)
+        assert-true (not ($step_without_env_json | str contains $secret_name)) $"Bump formula step may reference ($secret_name) only in env: ($step_without_env_json)"
+      } else {
+        let step_json = ($step | to json --raw)
+        assert-true (not ($step_json | str contains $secret_name)) $"non-bump step ($step_name) must not reference ($secret_name): ($step_json)"
+      }
+    }
+  }
+
+  let setup_step = ($job.steps | where { |s| ($s.uses? | default "") | str starts-with "Homebrew/actions/setup-homebrew@" } | first)
+  let setup_with = ($setup_step.with? | default {})
+  assert-true (($setup_with.token? | default "") == "") "Set up Homebrew must not set with.token"
+  assert-true (($setup_with.brew-gh-api-token? | default "") == "") "Set up Homebrew must not set with.brew-gh-api-token"
+  print "PASS: write-token secret is scoped strictly to Bump formula step env"
+
+  # 20. mise-action step explicitly pins mise version and keeps Nu 0.108.0 pin
+  let mise_steps = ($job.steps | where { |s| ($s.uses? | default "") | str starts-with "jdx/mise-action@" })
+  assert-true (($mise_steps | length) == 1) $"expected exactly 1 jdx/mise-action step, got ($mise_steps | length)"
+  let mise_step = ($mise_steps | first)
+  let mise_with = ($mise_step.with? | default {})
+  let mise_version = ($mise_with.version? | default "" | into string)
+  assert-true ($mise_version =~ '^\d+\.\d+\.\d+$') $"jdx/mise-action must pin an explicit mise version YYYY.M.P, got: '($mise_version)'"
+  let mise_toml = ($mise_with.mise_toml? | default "" | into string)
+  assert-true ($mise_toml | str contains 'nu = "0.108.0"') $"jdx/mise-action must keep Nu 0.108.0 pin, got: ($mise_toml)"
+  print $"PASS: jdx/mise-action explicitly pins mise ($mise_version) and Nu 0.108.0"
+
+  # 21. Missing secret with all step-level token env vars empty fails closed with clear message
+  let r21 = (run-case "missing-bump-token-all-empty" {
+    HOMEBREW_TAP_BUMP_TOKEN: ""
+    HOMEBREW_GITHUB_API_TOKEN: ""
+    GH_TOKEN: ""
+    DISPATCH_TAG: "v0.4.0"
+    DISPATCH_VERSION: "0.4.0"
+  })
+  assert-true ($r21.exit_code != 0) "missing-bump-token-all-empty must fail closed"
+  assert-true ($r21.stderr | str contains "HOMEBREW_TAP_BUMP_TOKEN") $"missing token message must name secret, got: ($r21.stderr)"
+  assert-true (($r21.calls | length) == 0) "missing-bump-token-all-empty must invoke no stubs"
+  print "PASS: missing secret with empty step env vars fails closed with actionable message"
 }
 
 try {
   run-all
   rm -rf $stub_root
-  print "ALL 18 TESTS PASSED"
+  print "ALL 21 TESTS PASSED"
 } catch { |err|
   if ($stub_root | path exists) {
     rm -rf $stub_root

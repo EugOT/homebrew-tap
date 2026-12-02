@@ -55,28 +55,35 @@ jobs:
     permissions:
       contents: read # checkout only; push and PR creation use HOMEBREW_TAP_BUMP_TOKEN
     steps:
-      # Clones this tap into the workspace and links it as eugene3dotdev/tap.
-      # `token` persists git credentials using the dedicated bump secret so
-      # `brew bump-formula-pr --no-fork` pushes with the same actor that opens
-      # the PR (never falling back to GITHUB_TOKEN).
+      # Clones this public tap into the workspace and links it as
+      # eugene3dotdev/tap. Omit `token` and `brew-gh-api-token` so
+      # setup-homebrew never exports the write secret to GITHUB_ENV or writes a
+      # global git credential; earlier steps (including Nu installation) run
+      # with read-only GITHUB_TOKEN only.
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@c262868c096d909fc278daa87ed9772967331ea3 # 2026.11.02.1
-        with:
-          token: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
-          brew-gh-api-token: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
 
+      # Pin mise explicitly (verified against jdx/mise release v2026.12.0) so
+      # the binary version is not selected at runtime.
       - name: Install Nu
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
+          version: "2026.12.0"
           cache: false
           mise_toml: |
             [tools]
             nu = "0.108.0"
 
+      # Scope the write secret strictly to this step's env. Homebrew 7.0.12
+      # authenticates HTTPS pushes (`--no-fork`) and PR creation from
+      # HOMEBREW_GITHUB_API_TOKEN (Library/Homebrew/bump.rb), and `gh` uses
+      # GH_TOKEN. scripts/bump-z3store.nu fails closed if the secret is absent.
       - name: Bump formula
         shell: nu {0}
         env:
           HOMEBREW_TAP_BUMP_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_ANALYTICS: "1"
           HOMEBREW_GIT_NAME: github-actions[bot]
