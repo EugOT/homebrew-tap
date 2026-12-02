@@ -25,19 +25,59 @@ if ($repo | is-empty) {
   error make { msg: "missing GITHUB_REPOSITORY environment variable" }
 }
 
+let event_name = ($env.GITHUB_EVENT_NAME? | default "")
+
 with-env {
   GH_TOKEN: $bump_token
   HOMEBREW_GITHUB_API_TOKEN: $bump_token
 } {
-  let requested = match ($env.GITHUB_EVENT_NAME? | default "") {
-    "repository_dispatch" => ($env.DISPATCH_TAG? | default "")
-    "workflow_dispatch" => ($env.INPUT_TAG? | default "")
-    _ => ""
+  let tag = match $event_name {
+    "repository_dispatch" => {
+      # repository_dispatch must carry both tag (vX.Y.Z) and matching version
+      # (X.Y.Z); never fall back to livecheck or skip the cross-check.
+      let dispatch_tag = ($env.DISPATCH_TAG? | default "")
+      let dispatch_version = ($env.DISPATCH_VERSION? | default "")
+
+      if ($dispatch_tag | str trim | is-empty) {
+        error make {
+          msg: "repository_dispatch payload missing required 'tag' field (expected tag=vX.Y.Z and version=X.Y.Z)"
+        }
+      }
+      if ($dispatch_version | str trim | is-empty) {
+        error make {
+          msg: "repository_dispatch payload missing required 'version' field (expected tag=vX.Y.Z and version=X.Y.Z)"
+        }
+      }
+
+      let parsed_dispatch = ($dispatch_tag | parse --regex '^v(?<v>\d+\.\d+\.\d+)$')
+      if ($parsed_dispatch | is-empty) {
+        error make { msg: $"refusing tag '($dispatch_tag)': expected vX.Y.Z" }
+      }
+      let expected_version = $parsed_dispatch.0.v
+      if $dispatch_version != $expected_version {
+        error make {
+          msg: $"payload version '($dispatch_version)' does not match tag '($dispatch_tag)'"
+        }
+      }
+      $dispatch_tag
+    }
+    "workflow_dispatch" => {
+      let input_tag = ($env.INPUT_TAG? | default "")
+      if ($input_tag | is-empty) {
+        let lc = (^brew livecheck --formula --json $formula | from json | first)
+        $"v($lc.version.latest)"
+      } else {
+        $input_tag
+      }
+    }
+    "schedule" => {
+      let lc = (^brew livecheck --formula --json $formula | from json | first)
+      $"v($lc.version.latest)"
+    }
+    _ => {
+      error make { msg: $"unsupported GITHUB_EVENT_NAME '($event_name)'" }
+    }
   }
-  let tag = if ($requested | is-empty) {
-    let lc = (^brew livecheck --formula --json $formula | from json | first)
-    $"v($lc.version.latest)"
-  } else { $requested }
 
   # Stable tags only: rc tags must never reach the tap formula.
   let parsed = ($tag | parse --regex '^v(?<v>\d+\.\d+\.\d+)$')
@@ -45,10 +85,6 @@ with-env {
     error make { msg: $"refusing tag '($tag)': expected vX.Y.Z" }
   }
   let version = $parsed.0.v
-  let claimed = ($env.DISPATCH_VERSION? | default "")
-  if ($claimed | is-not-empty) and ($claimed != $version) {
-    error make { msg: $"payload version ($claimed) does not match tag ($tag)" }
-  }
 
   let current = (^brew info --json=v2 $formula | from json | get formulae.0.versions.stable)
   if not (newer $version $current) {
