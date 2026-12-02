@@ -6,6 +6,24 @@
 #   workflow_dispatch  tag input (blank = ask livecheck)
 #   schedule           weekly livecheck fallback for a missed dispatch
 #
+# Authentication and repository assumptions:
+#   - Requires repository secret `HOMEBREW_TAP_BUMP_TOKEN` (fine-grained PAT or
+#     GitHub App token scoped to Eugene3dotdev/homebrew-tap with
+#     `Contents: write` and `Pull requests: write`). Using a dedicated token
+#     avoids depending on the repository setting "Allow GitHub Actions to
+#     create and approve pull requests" required for `GITHUB_TOKEN`, and fails
+#     closed with an actionable error when the secret is absent.
+#   - Remaining repo-setting assumptions:
+#     1. `HOMEBREW_TAP_BUMP_TOKEN` is configured, unexpired, and granted
+#        `Contents: write` and `Pull requests: write` on this repository.
+#     2. Branch rulesets allow the token actor to create and delete
+#        `bump-z3store-*` branches (for orphaned-branch retry cleanup) and to
+#        open pull requests targeting `main`.
+#     3. Upstream Eugene3dotdev/z3store has `HOMEBREW_TAP_DISPATCH_TOKEN`
+#        configured to send `repository_dispatch` events to this repository.
+#     4. Pull requests opened with a PAT or App token can trigger `pull_request`
+#        workflows on this tap if any are added later.
+#
 # Steps run in Nu (installed by jdx/mise-action); brew needs no bash step of
 # its own. The formula fetches a tag archive, so the bump uses
 # `--version`: brew rewrites the URL and recomputes sha256 itself.
@@ -35,17 +53,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write # push the bump branch to this tap
-      pull-requests: write # open the bump PR
+      contents: read # checkout only; push and PR creation use HOMEBREW_TAP_BUMP_TOKEN
     steps:
       # Clones this tap into the workspace and links it as eugene3dotdev/tap.
-      # `token` persists git credentials so `brew bump-formula-pr --no-fork`
-      # can push its branch; `brew-gh-api-token` lets brew open the PR.
+      # `token` persists git credentials using the dedicated bump secret so
+      # `brew bump-formula-pr --no-fork` pushes with the same actor that opens
+      # the PR (never falling back to GITHUB_TOKEN).
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@c262868c096d909fc278daa87ed9772967331ea3 # 2026.11.02.1
         with:
-          token: ${{ github.token }}
-          brew-gh-api-token: ${{ github.token }}
+          token: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          brew-gh-api-token: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
 
       - name: Install Nu
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
@@ -58,8 +76,7 @@ jobs:
       - name: Bump formula
         shell: nu {0}
         env:
-          GH_TOKEN: ${{ github.token }}
-          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_BUMP_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_ANALYTICS: "1"
           HOMEBREW_GIT_NAME: github-actions[bot]
@@ -67,50 +84,4 @@ jobs:
           DISPATCH_TAG: ${{ github.event.client_payload.tag }}
           DISPATCH_VERSION: ${{ github.event.client_payload.version }}
           INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          const formula = "eugene3dotdev/tap/z3store"
-
-          def newer [a: string, b: string] {
-            let x = ($a | split row "." | each { into int })
-            let y = ($b | split row "." | each { into int })
-            for i in 0..2 {
-              if ($x | get $i) > ($y | get $i) { return true }
-              if ($x | get $i) < ($y | get $i) { return false }
-            }
-            false
-          }
-
-          let requested = match $env.GITHUB_EVENT_NAME {
-            "repository_dispatch" => ($env.DISPATCH_TAG? | default "")
-            "workflow_dispatch" => ($env.INPUT_TAG? | default "")
-            _ => ""
-          }
-          let tag = if ($requested | is-empty) {
-            let lc = (^brew livecheck --formula --json $formula | from json | first)
-            $"v($lc.version.latest)"
-          } else { $requested }
-
-          # Stable tags only: rc tags must never reach the tap formula.
-          let parsed = ($tag | parse --regex '^v(?<v>\d+\.\d+\.\d+)$')
-          if ($parsed | is-empty) {
-            error make { msg: $"refusing tag '($tag)': expected vX.Y.Z" }
-          }
-          let version = $parsed.0.v
-          let claimed = ($env.DISPATCH_VERSION? | default "")
-          if ($claimed | is-not-empty) and ($claimed != $version) {
-            error make { msg: $"payload version ($claimed) does not match tag ($tag)" }
-          }
-
-          let current = (^brew info --json=v2 $formula | from json | get formulae.0.versions.stable)
-          if not (newer $version $current) {
-            print $"z3store ($current) is current; ($tag) is not newer"
-            exit 0
-          }
-
-          let open = (^gh pr list --repo $env.GITHUB_REPOSITORY --state open --search $"z3store ($version) in:title" --json number | from json)
-          if ($open | is-not-empty) {
-            print $"bump PR for ($version) already open: #($open.0.number)"
-            exit 0
-          }
-
-          ^brew bump-formula-pr --no-browse --no-fork --version $version $formula
+        run: ^nu scripts/bump-z3store.nu
