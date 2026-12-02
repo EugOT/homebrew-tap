@@ -3,7 +3,9 @@ class Z3store < Formula
   homepage "https://github.com/Eugene3dotdev/z3store"
   url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.3.1.tar.gz"
   sha256 "4e612fb24f0d1b10e9904a360e3163d7a0f46af5d5837fe351149405d36293aa"
-  license "MIT"
+  # License omitted: the pinned v0.3.1 archive has no LICENSE file
+  # (README.md:80-82 links to a missing ./LICENSE; tracked in TEO-809).
+  # Declare an SPDX `license` once upstream publishes a license grant.
   head "https://github.com/Eugene3dotdev/z3store.git", branch: "main"
 
   livecheck do
